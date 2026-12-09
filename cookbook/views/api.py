@@ -2686,6 +2686,28 @@ class RecipeUrlImportView(APIView):
             return Response(RecipeFromSourceResponseSerializer().to_representation(response), status=status.HTTP_400_BAD_REQUEST)
 
 
+# PIL.Image.format -> canonical IANA MIME type for the AI-import data URI.
+# PIL returns format names in uppercase (JPEG, PNG, WEBP, HEIF, MPO); most
+# vision providers reject uppercase media types in data URIs, and Gemini
+# specifically routes unrecognised image MIMEs through its PDF/document
+# decoder, surfacing as "The document has no pages." See issues #4027/#4173
+# and PR #4677.
+AI_IMPORT_PIL_FORMAT_TO_MIME = {
+    'JPEG': 'image/jpeg',
+    'MPO': 'image/jpeg',   # iPhone multi-picture object; primary frame is JPEG
+    'PNG': 'image/png',
+    'GIF': 'image/gif',
+    'WEBP': 'image/webp',
+    'HEIF': 'image/heic',
+    'HEIC': 'image/heic',
+}
+
+# ISO Base Media File Format "ftyp" brands that identify HEIC/HEIF content.
+# Used to recognise HEIC uploads when pillow-heif is not installed, so we can
+# forward correct image/heic bytes instead of mislabeling them as PDF.
+AI_IMPORT_HEIC_BRANDS = {b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'hevm', b'hevs', b'mif1', b'msf1'}
+
+
 class AiEndpointThrottle(UserRateThrottle):
     rate = AI_RATELIMIT
 
@@ -2732,17 +2754,41 @@ class AiImportView(APIView):
 
             if uploaded_file:
                 base64type = None
+                file_bytes = None
                 try:
                     img = PIL.Image.open(uploaded_file)
+                    # PIL has no MPO encoder; flatten the iPhone primary frame to JPEG.
+                    save_format = 'JPEG' if img.format == 'MPO' else (img.format or 'JPEG')
                     buffer = io.BytesIO()
-                    img.save(buffer, format=img.format)
-                    base64type = 'image/' + img.format
+                    try:
+                        img.save(buffer, format=save_format)
+                    except (OSError, ValueError, KeyError):
+                        # Encoder unavailable (e.g. HEIC without pillow-heif's writer).
+                        # Re-encode as JPEG so we always have a deliverable payload.
+                        save_format = 'JPEG'
+                        buffer.seek(0)
+                        buffer.truncate()
+                        img.convert('RGB').save(buffer, format='JPEG')
+                    base64type = AI_IMPORT_PIL_FORMAT_TO_MIME.get(save_format, 'image/' + save_format.lower())
                     file_bytes = buffer.getvalue()
                 except PIL.UnidentifiedImageError:
                     uploaded_file.seek(0)
                     file_bytes = uploaded_file.read()
-                    # TODO detect if PDF
-                    base64type = 'application/pdf'
+                    head = file_bytes[:16]
+                    if head.startswith(b'%PDF-'):
+                        base64type = 'application/pdf'
+                    elif len(head) >= 12 and head[4:8] == b'ftyp' and head[8:12] in AI_IMPORT_HEIC_BRANDS:
+                        # HEIC without pillow-heif: forward bytes with the correct MIME so
+                        # Gemini's image path is used (image/heic is supported natively) and
+                        # other providers return a clear "unsupported media" error instead
+                        # of the misleading "document has no pages".
+                        base64type = 'image/heic'
+                    else:
+                        response = {
+                            'error': True,
+                            'msg': _('Unsupported file type. Please upload a JPEG, PNG, WEBP, HEIC, or PDF.'),
+                        }
+                        return Response(RecipeFromSourceResponseSerializer(context={'request': request}).to_representation(response), status=status.HTTP_400_BAD_REQUEST)
 
                 # TODO cant use ingredient splitting because scraper gets upset "Please separate the ingredients into amount, unit, food and if required a note. "
                 # TODO maybe not use scraper?
